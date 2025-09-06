@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YouTube Multi Downloader (Web)</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 24px; }
+    .row { display: grid; grid-template-columns: 1fr; gap: 12px; max-width: 880px; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; box-shadow: 0 2px 8px rgba(0,0,0,.05); }
+    .progress { width: 100%; height: 12px; background: #eee; border-radius: 999px; overflow: hidden; }
+    .bar { height: 100%; width: 0%; background: linear-gradient(90deg,#4caf50,#8bc34a); transition: width .2s; }
+    .muted { color: #666; font-size: 12px; }
+    textarea { width: 100%; min-height: 100px; }
+    input[type="text"] { width: 100%; }
+    button { padding: 10px 16px; border: 0; border-radius: 10px; background: #111; color: #fff; cursor: pointer; }
+    .grid { display: grid; gap: 12px; }
+    .meta { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; color: #333; }
+    .tag { background:#f3f3f3; border-radius: 999px; padding:4px 10px; }
+    .done { background: linear-gradient(90deg,#2196f3,#03a9f4); }
+    .error { background: #f44336; color: #fff; padding: 8px 10px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>YouTube Multi Downloader</h1>
+  <p class="muted">Masukkan satu atau beberapa URL YouTube (pisahkan baris). Proses berjalan di server lokal lalu progress muncul real-time di browser.</p>
+
+  <div class="row">
+    <div class="card">
+      <div class="grid">
+        <label>
+          <div>URL Video (satu per baris)</div>
+          <textarea id="urls" placeholder="https://youtu.be/xxxxx
+https://www.youtube.com/watch?v=yyyyy"></textarea>
+        </label>
+        <label>
+          <div>Folder Output (kosongkan untuk folder project)</div>
+          <input id="outdir" type="text" placeholder="." />
+        </label>
+        <div>
+          <button id="startBtn">Mulai Download</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="jobs" class="grid"></div>
+  </div>
+
+  <script>
+    const jobsEl = document.getElementById("jobs");
+    const startBtn = document.getElementById("startBtn");
+
+    function el(tag, props={}, children=[]) {
+      const e = document.createElement(tag);
+      Object.entries(props).forEach(([k,v]) => {
+        if (k === "class") e.className = v;
+        else if (k === "text") e.textContent = v;
+        else e.setAttribute(k, v);
+      });
+      children.forEach(c => e.appendChild(c));
+      return e;
+    }
+
+    function createJobCard(url) {
+      const title = el("div", { class: "muted", text: url });
+      const progress = el("div", { class: "progress" }, [ el("div", { class: "bar", style: "width:0%" }) ]);
+      const meta = el("div", { class: "meta" }, [
+        el("span", { class: "tag", id: "pct"   , text: "0%" }),
+        el("span", { class: "tag", id: "spd"   , text: "speed: -" }),
+        el("span", { class: "tag", id: "size"  , text: "downloaded: - / -" }),
+        el("span", { class: "tag", id: "eta"   , text: "eta: -" }),
+      ]);
+      const log = el("div", { class: "muted", id: "log" });
+
+      const card = el("div", { class: "card" }, [ title, progress, meta, log ]);
+      card.refs = {
+        bar: progress.querySelector(".bar"),
+        pct: meta.querySelector("#pct"),
+        spd: meta.querySelector("#spd"),
+        size: meta.querySelector("#size"),
+        eta: meta.querySelector("#eta"),
+        log
+      };
+      return card;
+    }
+
+    async function startDownload() {
+      const raw = document.getElementById("urls").value.trim();
+      const outdir = document.getElementById("outdir").value.trim() || ".";
+      const urls = raw.split("\n").map(s => s.trim()).filter(Boolean);
+      if (!urls.length) {
+        alert("Mohon masukkan minimal satu URL");
+        return;
+      }
+
+      // Buat kartu untuk setiap URL
+      const cards = {};
+      urls.forEach(u => {
+        const c = createJobCard(u);
+        jobsEl.prepend(c);
+        cards[u] = c;
+      });
+
+      // Request ke backend
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ urls, outdir })
+      });
+      if (!res.ok) {
+        alert("Gagal memulai download");
+        return;
+      }
+      const data = await res.json();
+
+      // Buka SSE untuk setiap job
+      data.jobs.forEach(({ url, job_id }) => {
+        const card = cards[url];
+        const es = new EventSource(`/api/events/${job_id}`);
+
+        es.addEventListener("info", (e) => {
+          const d = JSON.parse(e.data);
+          card.refs.log.textContent = d.message || "";
+        });
+
+        es.addEventListener("progress", (e) => {
+          const d = JSON.parse(e.data);
+          const pct = d.percent != null ? d.percent : 0;
+          card.refs.bar.style.width = `${pct}%`;
+          card.refs.pct.textContent = `${pct}%`;
+          card.refs.spd.textContent = `speed: ${d.speed || "-"}`;
+          card.refs.size.textContent = `downloaded: ${d.downloaded || "-"} / ${d.total || "-"}`;
+          card.refs.eta.textContent = `eta: ${d.eta || "-"}`;
+        });
+
+        es.addEventListener("done", (e) => {
+          card.refs.log.textContent = "✅ Selesai";
+          card.refs.bar.classList.add("done");
+        });
+
+        es.addEventListener("error", (e) => {
+          try {
+            const d = JSON.parse(e.data);
+            card.appendChild(el("div", { class: "error", text: d.message || "Error" }));
+          } catch (_) {
+            card.appendChild(el("div", { class: "error", text: "Error tidak diketahui" }));
+          }
+        });
+
+        es.addEventListener("end", () => { es.close(); });
+      });
+    }
+
+    startBtn.addEventListener("click", startDownload);
+  </script>
+</body>
+</html>
